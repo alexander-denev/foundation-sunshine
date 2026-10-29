@@ -171,6 +171,18 @@ When enabled, the host runs a DSU (cemuhook) server that forwards the client con
 3. Move the controller and confirm motion inside the emulator.
 
 The client controller needs its own gyroscope; "Emulate a DS4 when the client gamepad reports motion" is also available.
+### Client cursor and automatic mouse mode
+
+With a client that supports it, the client draws the host's cursor as its own pointer, so pointer movement does not wait for the video. When a game hides, locks, or recentres the cursor, the client switches between desktop (absolute) and game (relative) mouse input by itself. The host leaves the cursor out of the video only while every connected client draws it.
+
+**Enable and check:**
+
+1. Use a Windows host and a client with automatic mouse mode, such as Moonlight V+ with **Automatic mouse mode** on (the default). The host needs no setting; Zako Direct, Desktop Duplication, and WGC capture all work.
+2. On the desktop, the pointer moves without stream delay, has the host's shape, and there is no second cursor in the video. In a game that captures the mouse, input switches to relative mode on the first mouse movement.
+3. On the client, Ctrl+Alt+Shift+M switches to the other mode and keeps it; Ctrl+Alt+Shift+A keeps the current mode or returns to automatic.
+4. While another connected client needs the cursor in the video, or Sunshine cannot read the cursor (a UAC prompt when not running as the service), the video keeps the cursor and the client falls back to its regular mouse settings where needed.
+
+Clients that only support the earlier client-side cursor keep their behaviour: with the local cursor shown in remote-desktop mouse mode, they draw the cursor themselves and the video leaves it out for every client.
 
 
 ### DualSense and virtual controllers
