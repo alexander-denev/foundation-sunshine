@@ -1,0 +1,142 @@
+name: Fork release
+
+# Publishes a GitHub release with the Windows installers each time a push to
+# master has been built successfully by "Build and Release" (main.yml).
+#
+# This workflow builds nothing itself. GitHub starts it when a main.yml run
+# finishes (the workflow_run event below), and it attaches the files that run
+# uploaded. It is a separate file so that main.yml stays exactly as upstream has
+# it, and rebasing onto upstream does not conflict over it.
+#
+# A release made here does not start sign-and-repackage.yml: releases created
+# with the workflow's own GITHUB_TOKEN do not trigger other workflows.
+on:
+  workflow_run:
+    workflows: [Build and Release]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of a successful "Build and Release" run of master to publish (the number at the end of the run's URL)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: AlkaidLab/foundation-sunshine
+  WINDOWS_JOB: Windows
+
+jobs:
+  publish:
+    # Successful builds of pushes to master only: not pull requests or the nightly build
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+    steps:
+      - name: Check the build
+        id: build
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
+          path=$(jq -r .path <<<"$run")
+          branch=$(jq -r .head_branch <<<"$run")
+          conclusion=$(jq -r .conclusion <<<"$run")
+          sha=$(jq -r .head_sha <<<"$run")
+          echo "Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID ($branch at ${sha:0:10})" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$path" != .github/workflows/main.yml ] || [ "$branch" != master ] || [ "$conclusion" != success ]; then
+            echo "::error::Run $RUN_ID is not a successful main.yml build of master ($path, $branch, $conclusion)"
+            exit 1
+          fi
+          # A push that changes only documentation runs main.yml without building Windows
+          windows=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
+                      --jq ".jobs[] | select(.name == \"$WINDOWS_JOB\") | .conclusion" | head -n1)
+          if [ "$windows" != success ]; then
+            echo "::notice title=No release::This build did not build Windows (${windows:-no Windows job}), so there is nothing to release"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the built commit
+        if: steps.build.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.build.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Compare with the last release
+        id: last
+        if: steps.build.outputs.skip != 'true'
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+        run: |
+          last_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                       --jq '[.[] | select(.tag_name | startswith("hybrid-"))] | sort_by(.created_at) | last | .tag_name // ""')
+          echo "tag=$last_tag" >> "$GITHUB_OUTPUT"
+          echo "Last release: ${last_tag:-none}"
+          [ -n "$last_tag" ] || exit 0
+          # Only CI files (.github/) changed: the program is the same, so no new release.
+          # A manual run publishes anyway.
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] && git diff --quiet "$last_tag" "$SHA" -- . ':(exclude).github'; then
+            echo "::notice title=No release::${SHA:0:10} builds the same code as $last_tag"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Collect the installers
+        if: steps.build.outputs.skip != 'true' && steps.last.outputs.skip != 'true'
+        run: |
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/downloaded" -p 'sunshine-windows-r*'
+          mkdir -p "$RUNNER_TEMP/assets"
+          find "$RUNNER_TEMP/downloaded" -type f \( -name 'Sunshine.*.WindowsInstaller.exe' -o -name 'Sunshine.*.Portable-x64.zip' -o -name 'SHA256SUMS.txt' \) \
+            -exec cp {} "$RUNNER_TEMP/assets/" \;
+          [ -n "$(ls "$RUNNER_TEMP"/assets/*.exe 2>/dev/null)" ] || { echo "::error::The build has no installer"; exit 1; }
+          ls -la "$RUNNER_TEMP/assets"
+
+      - name: Write the release notes
+        if: steps.build.outputs.skip != 'true' && steps.last.outputs.skip != 'true'
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          LAST_TAG: ${{ steps.last.outputs.tag }}
+        run: |
+          git fetch -q --no-tags "https://github.com/$UPSTREAM.git" master:refs/remotes/upstream/master
+          base=$(git merge-base "$SHA" upstream/master)
+          upstream_tag=$(git describe --tags --abbrev=0 "$base" 2>/dev/null || echo "")
+          {
+            echo "Built from \`master\` at \`${SHA:0:10}\`, on top of upstream ${upstream_tag:+$upstream_tag, }\`${base:0:10}\`."
+            echo
+            echo "Foundation Sunshine host with **cursor protocol v2**, which the hybrid-mouse Moonlight client (https://github.com/$GITHUB_REPOSITORY_OWNER/moonlight-qt/releases) needs for automatic mouse mode."
+            echo
+            echo "- Stop or uninstall any other Sunshine on this PC first, then pair your client again."
+            echo "- Telemetry is on by default upstream: turn it off in the web panel under About › Privacy."
+            echo "- The installer adds the virtual display and virtual mouse drivers' test certificates to Windows' Trusted Root store, and uninstalling does not remove them."
+            echo "- RTX HDR is not included (it needs NVIDIA's private SDK, which only the official build can download)."
+            echo
+            echo "Files: \`*.WindowsInstaller.exe\` is the installer; \`*.Portable-x64.zip\` runs without installing; \`SHA256SUMS.txt\` has checksums from the build."
+            echo
+            echo "### Changes on top of upstream"
+            git log --reverse --no-merges --format='- %s' "$base..$SHA"
+            echo
+            echo "The installers are not code-signed, so Windows SmartScreen warns when you run them: choose **More info → Run anyway**."
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Publish the release
+        if: steps.build.outputs.skip != 'true' && steps.last.outputs.skip != 'true'
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+        run: |
+          tag="hybrid-$(date -u +%Y%m%d-%H%M)"
+          gh release create "$tag" "$RUNNER_TEMP"/assets/* --repo "$GITHUB_REPOSITORY" --target "$SHA" --latest \
+            --title "Hybrid mouse $(date -u +%Y-%m-%d) (${SHA:0:10})" --notes-file "$RUNNER_TEMP/notes.md"
+          echo "Release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag" | tee -a "$GITHUB_STEP_SUMMARY"
