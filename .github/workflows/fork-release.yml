@@ -1,7 +1,7 @@
 name: Fork release
 
-# Publishes a GitHub release with the Windows installers each time a push to
-# master has been built successfully by "Build and Release" (main.yml).
+# Publishes a GitHub release with the Windows installers each time master
+# has been built successfully by "Build and Release" (main.yml).
 #
 # This workflow builds nothing itself. GitHub starts it when a main.yml run
 # finishes (the workflow_run event below), and it attaches the files that run
@@ -36,10 +36,11 @@ env:
 
 jobs:
   publish:
-    # Successful builds of pushes to master only: not pull requests or the nightly build
+    # Successful builds of master, from a push or started by hand: not pull requests or the nightly build
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+      ((github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+       github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
